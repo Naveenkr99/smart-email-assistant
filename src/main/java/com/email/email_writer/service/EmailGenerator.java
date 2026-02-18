@@ -15,6 +15,10 @@ import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 
+import reactor.core.publisher.Mono;
+import reactor.util.retry.Retry;
+import java.time.Duration;
+
 
 @Service
 public class EmailGenerator {
@@ -32,12 +36,20 @@ public class EmailGenerator {
         this.webClient = webClient;
     }
 
+    // Custom exception to trigger retry on 429
+    private static class TooManyRequestsException extends RuntimeException {
+        private final int retryAfterSeconds;
+        public TooManyRequestsException(String message, int retryAfterSeconds) {
+            super(message);
+            this.retryAfterSeconds = retryAfterSeconds;
+        }
+        public int getRetryAfterSeconds() { return retryAfterSeconds; }
+    }
 
-    public String generateEmailReply(EmailRequest emailRequest){
-        //build the prompt
+    // Reactive method - used by controller
+    public Mono<String> generateEmailReplyReactive(EmailRequest emailRequest) {
         String prompt = buildPrompt(emailRequest);
 
-        //craft the request body according to Gemini API spec
         Map<String, Object> requestBody = Map.of(
                 "contents", new Object[]{
                         Map.of("parts", new Object[]{
@@ -46,22 +58,70 @@ public class EmailGenerator {
                 }
         );
 
-        // Build a validated target URI from configuration values
         String targetUrl = buildTargetUrl();
         log.debug("Calling Gemini API at {}", redactUriForLogging(targetUrl));
-        URI targetUri = URI.create(targetUrl);
 
-        // do the request and get response
-        String response = webClient.post()
-                .uri(targetUri)
-                .header("Content-Type","application/json")
+        final int maxRetries = 3;
+
+        return webClient.post()
+                .uri(targetUrl)
+                .header("Content-Type", "application/json")
                 .bodyValue(requestBody)
-                .retrieve()
-                .bodyToMono(String.class)
-                .block();
+                .exchangeToMono(clientResponse -> {
+                    int code = clientResponse.statusCode().value();
+                    if (code == 429) {
+                        String retryAfter = clientResponse.headers().asHttpHeaders().getFirst("Retry-After");
+                        int retrySecs = -1;
+                        try {
+                            if (retryAfter != null && !retryAfter.isBlank()) {
+                                retrySecs = Integer.parseInt(retryAfter.trim());
+                            }
+                        } catch (Exception ignored) {
+                            // fallback to exponential backoff
+                        }
+                        final int finalRetrySecs = retrySecs;
+                        return clientResponse.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(ignored -> Mono.error(new TooManyRequestsException("429 from Gemini API", finalRetrySecs)));
+                    } else if (clientResponse.statusCode().isError()) {
+                        return clientResponse.createException().flatMap(Mono::error);
+                    } else {
+                        return clientResponse.bodyToMono(String.class);
+                    }
+                })
+                .retryWhen(Retry.from(retrySignals -> retrySignals.flatMap(signal -> {
+                    Throwable failure = signal.failure();
+                    if (!(failure instanceof TooManyRequestsException)) {
+                        return Mono.error(failure);
+                    }
+                    if (signal.totalRetriesInARow() >= maxRetries) {
+                        return Mono.error(failure);
+                    }
 
-        // return response
-        return extractResponseContent(response);
+                    TooManyRequestsException t = (TooManyRequestsException) failure;
+                    int retryAfterSecs = t.getRetryAfterSeconds();
+                    Duration delay;
+                    if (retryAfterSecs > 0) {
+                        delay = Duration.ofSeconds(retryAfterSecs);
+                    } else {
+                        // exponential backoff: 1s, 2s, 4s... capped at 60s
+                        long secs = (long) Math.min(60, Math.pow(2, signal.totalRetriesInARow()));
+                        delay = Duration.ofSeconds(Math.max(1, secs));
+                    }
+
+                    log.warn("Retrying Gemini API after {}s (attempt {}/{})", delay.getSeconds(), signal.totalRetriesInARow() + 1, maxRetries);
+                    return Mono.delay(delay);
+                })))
+                .flatMap(response -> Mono.just(extractResponseContent(response)));
+    }
+
+    // Blocking wrapper for backward compatibility
+    public String generateEmailReply(EmailRequest emailRequest) {
+        return generateEmailReplyReactive(emailRequest)
+                .onErrorResume(throwable -> {
+                    log.error("Error calling Gemini API (blocking): {}", throwable.toString());
+                    return Mono.just("Error from Gemini API: " + throwable.getMessage());
+                })
+                .block();
     }
 
     private String buildTargetUrl() {
